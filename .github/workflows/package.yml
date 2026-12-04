@@ -123,6 +123,8 @@ jobs:
           retention-days: 7
 
   publish-runtime-components:
+    # 停用 CNB / Cloudflare 发布步骤（PX-2632）；恢复时移除此行即可。
+    if: false
     needs: runtime-components
     runs-on: ubuntu-latest
     permissions:
@@ -648,7 +650,9 @@ jobs:
           exit 1
 
   deploy-launcher-update:
-    if: (github.ref_type == 'tag' && !contains(github.ref_name, '-')) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # 停用 CNB / Cloudflare 发布步骤（PX-2632）；恢复时移除此行并取消下一行注释即可。
+    if: false
+    # if: (github.ref_type == 'tag' && !contains(github.ref_name, '-')) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: [package, publish-runtime-components]
     permissions:
       contents: write
