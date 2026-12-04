@@ -430,7 +430,8 @@ jobs:
         env:
           # Prefer the new Secret name while keeping existing release credentials usable.
           AZURPILOT_LAUNCHER_MTLS_IDENTITY_PEM_B64: ${{ secrets.AZURPILOT_LAUNCHER_MTLS_IDENTITY_PEM_B64 || secrets.ALAS_LAUNCHER_MTLS_IDENTITY_PEM_B64 }}
-          REQUIRE_LAUNCHER_MTLS_IDENTITY: "1"
+          # 停用发布期间不强制要求 mTLS 证书（build.rs 用 is_some() 检查变量是否存在，故需整行移除/注释，不可设为 "0"）；恢复发布时取消注释即可（PX-2632）。
+          # REQUIRE_LAUNCHER_MTLS_IDENTITY: "1"
         run: cargo build --locked --release --features custom-protocol
       - name: Sign and verify Windows launcher
         if: runner.os == 'Windows' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
@@ -532,7 +533,9 @@ jobs:
             AzurPilot_Setup_*.exe
       - name: Release
         uses: softprops/action-gh-release@v2
-        if: github.ref_type == 'tag'
+        # 停用发布期间禁止无 mTLS 证书构建进入 GitHub Release；恢复发布时移除此行并取消下一行注释即可（PX-2632）。
+        if: false
+        # if: github.ref_type == 'tag'
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
@@ -540,7 +543,9 @@ jobs:
             AP-${{ runner.os }}-*
             AzurPilot_Setup_*.exe
       - name: Upload canary payloads to GitHub Release
-        if: github.event_name == 'push'
+        # 停用发布期间禁止无 mTLS 证书构建进入 GitHub canary Release；恢复发布时移除此行并取消下一行注释即可（PX-2632）。
+        if: false
+        # if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
