@@ -83,8 +83,6 @@ jobs:
             platform: linux-x86_64
           - os: windows-latest
             platform: windows-x86_64
-          - os: macos-latest
-            platform: macos-aarch64
     steps:
       # 日志脱敏：注册 URL 掩码清单（明文见 tools/ci/log-mask.txt；base64 藏在
       # 环境变量里，避免本步骤自身的日志先出现 URL）。掩码对本 job 之后的全部
@@ -168,40 +166,48 @@ jobs:
           path: runtime-artifacts
       - name: Validate complete runtime manifest
         run: python tools/build_components.py --merge runtime-artifacts --output runtime-manifest.json
-      - name: Upload immutable component archives to GitHub
+      - name: Upload immutable component archives to GitHub and CNB in parallel
         shell: bash
         run: |
-          set -euo pipefail
-          gh release view runtime >/dev/null 2>&1 || gh release create runtime --title 'Runtime components' --notes 'CI-built runtime archives. The manifest is published only in launcher stable.json.' --prerelease
-          shopt -s nullglob
-          files=(runtime-artifacts/component-*.zip)
-          existing="$(gh release view runtime --json assets --jq '.assets[].name')"
-          for file in "${files[@]}"; do
-            if grep -Fxq "$(basename "$file")" <<<"$existing"; then continue; fi
-            gh release upload runtime "$file"
-          done
-      - name: Upload immutable component archives to CNB
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${CNB_TOKEN:?Set CNB_TOKEN secret}"
-          cli="${RUNNER_TEMP}/git-cnb"
-          auth=(-H "Authorization: token ${CNB_TOKEN}" -H 'Accept: application/vnd.cnb.api+json')
-          release_json="$(curl -fsS "${auth[@]}" "${CNB_API}/${CNB_REPO}/-/releases/tags/${CNB_RELEASE_TAG}")"
-          [[ -n "$(jq -r '.id // empty' <<<"$release_json")" ]]
-          shopt -s nullglob
-          for file in runtime-artifacts/component-*.zip; do
-            name="$(basename "$file")"
-            # 内容摘要进入文件名，存在即复用；保留旧组件供旧清单和修复任务下载。
-            if jq -e --arg name "$name" '.assets[]? | select(.name == $name)' <<<"$release_json" >/dev/null; then
-              continue
-            fi
-            if [[ ! -x "$cli" ]]; then
-              curl -fsSL "https://cnb.cool/looc/git-cnb/-/releases/download/${CNB_CLI_VERSION}/git-cnb_linux_amd64" -o "$cli"
-              chmod +x "$cli"
-            fi
-            "$cli" --repo="$CNB_REPO" release asset-upload -t "$CNB_RELEASE_TAG" -f "$file"
-          done
+          set -uo pipefail
+          upload_github() (
+            set -euo pipefail
+            gh release view runtime >/dev/null 2>&1 || gh release create runtime --title 'Runtime components' --notes 'CI-built runtime archives. The manifest is published only in launcher stable.json.' --prerelease
+            shopt -s nullglob
+            files=(runtime-artifacts/component-*.zip)
+            existing="$(gh release view runtime --json assets --jq '.assets[].name')"
+            for file in "${files[@]}"; do
+              if grep -Fxq "$(basename "$file")" <<<"$existing"; then continue; fi
+              gh release upload runtime "$file"
+            done
+          )
+          upload_cnb() (
+            set -euo pipefail
+            : "${CNB_TOKEN:?Set CNB_TOKEN secret}"
+            cli="${RUNNER_TEMP}/git-cnb"
+            auth=(-H "Authorization: token ${CNB_TOKEN}" -H 'Accept: application/vnd.cnb.api+json')
+            release_json="$(curl -fsS "${auth[@]}" "${CNB_API}/${CNB_REPO}/-/releases/tags/${CNB_RELEASE_TAG}")"
+            [[ -n "$(jq -r '.id // empty' <<<"$release_json")" ]]
+            shopt -s nullglob
+            for file in runtime-artifacts/component-*.zip; do
+              name="$(basename "$file")"
+              # 内容摘要进入文件名，存在即复用；保留旧组件供旧清单和修复任务下载。
+              if jq -e --arg name "$name" '.assets[]? | select(.name == $name)' <<<"$release_json" >/dev/null; then
+                continue
+              fi
+              if [[ ! -x "$cli" ]]; then
+                curl -fsSL "https://cnb.cool/looc/git-cnb/-/releases/download/${CNB_CLI_VERSION}/git-cnb_linux_amd64" -o "$cli"
+                chmod +x "$cli"
+              fi
+              "$cli" --repo="$CNB_REPO" release asset-upload -t "$CNB_RELEASE_TAG" -f "$file"
+            done
+          )
+          upload_github & github_pid=$!
+          upload_cnb & cnb_pid=$!
+          failed=0
+          wait "$github_pid" || { echo "::error::GitHub 组件上传失败" >&2; failed=1; }
+          wait "$cnb_pid" || { echo "::error::CNB 组件上传失败" >&2; failed=1; }
+          exit "$failed"
       - name: Merge runtime into launcher stable.json and publish static assets
         shell: bash
         run: |
@@ -217,7 +223,7 @@ jobs:
           import json, sys, time, urllib.error
           sys.path.insert(0, 'tools')
           from merge_stable_manifest import fetch_manifest
-          expected = json.load(open('runtime-manifest.json'))
+          expected = json.load(open('cf-worker/public/updata/stable.json'))['runtime']
           for attempt in range(10):
               try:
                   actual = fetch_manifest('https://launcher-api.azurpilot.com/updata/stable.json', timeout=15)
@@ -231,7 +237,7 @@ jobs:
               raise SystemExit('Published stable.json does not contain the expected runtime components')
           PY
 
-  # 前端产物单点构建：四个平台 package job 共用同一份 dist（产物与平台
+  # 前端产物单点构建：三个平台 package job 共用同一份 dist（产物与平台
   # 无关），避免 Windows ARM64 等平台重复执行缓慢的 npm 构建步骤。
   frontend-dist:
     runs-on: ubuntu-latest
@@ -278,7 +284,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest, windows-11-arm]
+        os: [ubuntu-22.04, windows-latest, windows-11-arm]
 
     steps:
       # 日志脱敏：注册 URL 掩码清单（明文见 tools/ci/log-mask.txt；base64 藏在
@@ -498,15 +504,6 @@ jobs:
             esac
             mkdir -p launcher-updater
             cp target/release/azurpilot "launcher-updater/azurpilot-linux-$arch_key"
-          macos: |
-            arch=$(uname -m)
-            case "$arch" in
-              x86_64) arch_key="x86_64" ;;
-              aarch64|arm64) arch_key="aarch64" ;;
-              *) echo "Unsupported architecture: $arch"; exit 1 ;;
-            esac
-            mkdir -p launcher-updater
-            cp target/release/azurpilot "launcher-updater/azurpilot-darwin-$arch_key"
           windows: |
             $arch = $env:PROCESSOR_ARCHITECTURE.ToLower()
             if ($arch -eq "amd64") { $arch = "x86_64" }
@@ -521,6 +518,7 @@ jobs:
           name: launcher-updater-${{ matrix.os }}
           compression-level: 0
           path: launcher-updater/*
+          if-no-files-found: error
       - name: Upload artifacts
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
@@ -531,13 +529,15 @@ jobs:
             AzurPilot-${{ runner.os }}-*
             AP-${{ runner.os }}-*
             AzurPilot_Setup_*.exe
-      - name: Release
+      - name: Upload prerelease assets
         uses: softprops/action-gh-release@v2
         # 停用发布期间禁止无 mTLS 证书构建进入 GitHub Release；恢复发布时移除此行并取消下一行注释即可（PX-2632）。
         if: false
         # if: github.ref_type == 'tag'
         with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: true
+          overwrite_files: false
+          fail_on_unmatched_files: false
           files: |
             AzurPilot-${{ runner.os }}-*
             AP-${{ runner.os }}-*
@@ -557,6 +557,66 @@ jobs:
           files=(launcher-updater/azurpilot-*)
           [ "${#files[@]}" -gt 0 ] || { echo "::error::no canary payloads found" >&2; exit 1; }
           gh release upload canary "${files[@]}" --clobber
+
+
+  # 正式版发布 Windows x64 / ARM64 和 Linux x64。
+  release-launcher:
+    if: ${{ !cancelled() && github.repository == 'wess09/AzurPilotLauncher' && github.ref_type == 'tag' && !contains(github.ref_name, '-') && needs.package.result == 'success' }}
+    needs: package
+    runs-on: ubuntu-latest
+    concurrency:
+      group: launcher-release-assets
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    env:
+      RELEASE_LANE: core
+      ARTIFACT_RUNNERS: '{ubuntu-22.04,windows-latest,windows-11-arm}'
+      MIRROR_PLATFORMS: 'linux-x86_64,windows-x86_64,windows-aarch64'
+    outputs:
+      published: ${{ steps.upload.outputs.published }}
+    steps:
+      - name: Register log masks
+        shell: bash
+        env:
+          AZURPILOT_LOG_MASK_B64: "IyBDSSDml6Xlv5fmjqnnoIHmuIXljZXvvIjmmI7mlofln7rlh4bvvInjgIIKIyDmr4/kuKogam9iIOmmluatpeaKiuWug+mAkOihjOazqOWGjOS4uiA6OmFkZC1tYXNrOjrvvIxHaXRIdWIg5Lya5oqK5pel5b+X5Lit5ZG95Lit55qE5a2Q5Liy5pu/5o2i5Li6ICoqKuOAggojIOS/ruaUueWQjuaJp+ihjDogYmFzZTY0IC13MCDmnKzmlofku7bvvIjot7Pov4fms6jph4rooYzvvInvvIzmiorovpPlh7rlkIzmraXmm7/mjaIKIyAuZ2l0aHViL3dvcmtmbG93cy9wYWNrYWdlLnltbCDkuI4gdGVzdC55bWwg5Lit5omA5pyJIEFaVVJQSUxPVF9MT0dfTUFTS19CNjQg55qE5YC844CCCiMg5rOo5oSP77ya5pys5paH5Lu25LiN5Lya5Ye6546w5Zyo5pel5b+X6YeM77yI5o6p56CB5q2l6aqk5Y+q6L6T5Ye6IGFkZC1tYXNrIOWRveS7pO+8ie+8jOaUueWKqOivt+S/neaMgeavj+ihjOS4gOS4quWujOaVtOadoeebruOAgeS4jeimgeeVmeepuuihjOOAggpodHRwLmh0dHBzOi8vZ2l0aHViLmNvbS8uZXh0cmFoZWFkZXIKaHR0cHM6Ly9sYXVuY2hlci1hcGkuYXp1cnBpbG90LmNvbS91cGRhdGEvc3RhYmxlLmpzb24KaHR0cHM6Ly9sYXVuY2hlci1hcGkuYXp1cnBpbG90LmNvbQpodHRwczovL2xhdW5jaGVyLWFwaS5jbi5henVycGlsb3QuY29tL3VwZGF0YS9zdGFibGUuanNvbgpodHRwczovL2xhdW5jaGVyLWFwaS5jbi5henVycGlsb3QuY29tCmh0dHBzOi8vbGF1bmNoZXItZG93bmxvYWQuYXp1cnBpbG90LmNvbQpodHRwczovL2FwaS5jbmIuY29vbApodHRwczovL2NuYi5jb29sCmh0dHBzOi8vZ2l0aHViLmNvbS93ZXNzMDkvQXp1clBpbG90TGF1bmNoZXIKaHR0cHM6Ly9naXRodWIuY29tL3dlc3MwOS9BenVyUGlsb3QKaHR0cHM6Ly9hcGkuZ2l0aHViLmNvbQpodHRwczovL3VwbG9hZHMuZ2l0aHViLmNvbQpodHRwczovL29iamVjdHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tCmh0dHBzOi8vZG9jcy5naXRodWIuY29tCmh0dHBzOi8vZ2l0aHViLmNvbS9hc3RyYWwtc2gvc2V0dXAtdXYKaHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2FzdHJhbC1zaC9zZXR1cC11dgpodHRwczovL2dpdGh1Yi5jb20vYXN0cmFsLXNoL3V2Cmh0dHBzOi8vYXN0cmFsLnNoCmh0dHBzOi8vZ2l0aHViLmNvbS9hY3Rpb25zL3B5dGhvbi12ZXJzaW9ucwpodHRwczovL2dpdGh1Yi5jb20vYWN0aW9ucy9zZXR1cC1weXRob24KaHR0cHM6Ly9naXRodWIuY29tL2FjdGlvbnMvbm9kZS12ZXJzaW9ucwpodHRwczovL3N0YXRpYy5ydXN0LWxhbmcub3JnCmh0dHBzOi8vc2gucnVzdHVwLnJzCmh0dHBzOi8vY3JhdGVzLmlvCmh0dHBzOi8vaW5kZXguY3JhdGVzLmlvCmh0dHBzOi8vc3RhdGljLmNyYXRlcy5pbwpodHRwczovL2RvYy5ydXN0LWxhbmcub3JnCmh0dHBzOi8vZ2l0aHViLmNvbS9ydXN0LWxhbmcKaHR0cHM6Ly92Mi50YXVyaS5hcHAKaHR0cHM6Ly90YXVyaS5hcHAKaHR0cHM6Ly93d3cuaW5ub3NldHVwLmNvbQpodHRwczovL3JvbGx1cGpzLm9yZwpodHRwczovL3ZpdGUuZGV2Cmh0dHBzOi8vcmVnaXN0cnkubnBtanMub3JnCmh0dHBzOi8vZG9jcy5ucG1qcy5jb20KaHR0cHM6Ly9jbGkuZ2l0aHViLmNvbQpodHRwczovL3B5cGkub3JnCmh0dHBzOi8vZmlsZXMucHl0aG9uaG9zdGVkLm9yZwpodHRwczovL2RsLmdvb2dsZS5jb20KaHR0cHM6Ly9wYWNrYWdlcy5taWNyb3NvZnQuY29tCmh0dHBzOi8vY2hvY29sYXRleS5vcmcKaHR0cHM6Ly9jb21tdW5pdHkuY2hvY29sYXRleS5vcmcKaHR0cHM6Ly9ha2EubXMKaHR0cHM6Ly9naXRodWIuY29tL2Nsb3VkZmxhcmUvd29ya2Vycy1zZGsKaHR0cHM6Ly9leGFtcGxlLmNvbQpsYXVuY2hlci1hcGkuYXp1cnBpbG90LmNvbS91cGRhdGEvKgpsYXVuY2hlci1hcGkuYXp1cnBpbG90LmNvbQpsYXVuY2hlci1hcGkuY24uYXp1cnBpbG90LmNvbS91cGRhdGEvKgpsYXVuY2hlci1hcGkuY24uYXp1cnBpbG90LmNvbQpsYXVuY2hlci1kb3dubG9hZC5henVycGlsb3QuY29tCmF6dXJwaWxvdC5jb20KYXBpLmNuYi5jb29sCmNuYi5jb29sCmxhdW5jaGVyLWNsb3VkZmxhcmUtY2RuLWRvd25sb2FkLmF6dXJwaWxvdC5jb20K"
+        run: |
+          printf '%s' "$AZURPILOT_LOG_MASK_B64" | openssl base64 -d -A | while IFS= read -r value; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-${{ env.ARTIFACT_RUNNERS }}
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: launcher-updater-${{ env.ARTIFACT_RUNNERS }}
+          path: release-artifacts
+      - name: Publish complete assets for this lane without replacing existing files
+        id: upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          python tools/publish_launcher_release.py "$RELEASE_LANE" "$GITHUB_REF_NAME" release-artifacts release-verified \
+            2>&1 | bash tools/ci/redact-urls.sh
+      - name: Dispatch MirrorChyan for the ready platforms only
+        if: steps.upload.outputs.published == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release.yml \
+            -f tag="$GITHUB_REF_NAME" -f platforms="$MIRROR_PLATFORMS"
+          if [[ "$RELEASE_LANE" == core ]]; then
+            gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note.yml -f tag="$GITHUB_REF_NAME"
+          fi
 
   # 一次性修复：给线上 stable.json 各平台补齐 cnb_url/gitcode_url 真实直链。
   # 不改 payload/tag/Release，其余字段原样保留。
@@ -657,11 +717,10 @@ jobs:
   deploy-launcher-update:
     # 停用 CNB / Cloudflare 发布步骤（PX-2632）；恢复时移除此行并取消下一行注释即可。
     if: false
-    # if: (github.ref_type == 'tag' && !contains(github.ref_name, '-')) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    needs: [package, publish-runtime-components]
+    # if: 见上游 3.1.6 条件（release-launcher 成功后发布）
+    needs: [package, release-launcher]
     permissions:
       contents: write
-      actions: write
     concurrency:
       group: launcher-stable-manifest
       cancel-in-progress: false
@@ -700,13 +759,36 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Protect newer or already published stable manifests
+        id: stable-guard
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -o pipefail
+          python - <<'PYGUARD' 2>&1 | bash tools/ci/redact-urls.sh
+          import os
+          import sys
+          sys.path.insert(0, 'tools')
+          from merge_stable_manifest import fetch_manifest
+          from publish_launcher_release import parsed_version
+          current = fetch_manifest(os.environ['NEW_UPDATE_URL'])
+          target = parsed_version(os.environ['GITHUB_REF_NAME'])
+          online = parsed_version(current.get('version', ''))
+          if not target or not online:
+              raise SystemExit('Cannot establish version order; refusing to write stable.json')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'publish={str(target > online).lower()}\n')
+          print('Current stable version kept.' if target <= online else 'Stable update can proceed.')
+          PYGUARD
       - name: Download launcher updater payloads
+        if: github.ref_type != 'tag' || steps.stable-guard.outputs.publish == 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: launcher-updater-*
           merge-multiple: true
           path: launcher-updater
       - name: Prepare versioned launcher updater payloads
+        if: github.ref_type != 'tag' || steps.stable-guard.outputs.publish == 'true'
         env:
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || needs.package.outputs.canary-version }}
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'canary' }}
@@ -742,8 +824,14 @@ jobs:
               p for p in source_root.glob("azurpilot-*")
               if p.is_file() and p.name != "stable.json"
           )
-          if not files:
-              raise SystemExit("No launcher payloads found in launcher-updater/")
+          if not files or any(file.stat().st_size == 0 for file in files):
+              raise SystemExit("Missing or empty launcher payload")
+          required = {
+              "azurpilot-windows-x86_64.exe", "azurpilot-windows-aarch64.exe",
+              "azurpilot-linux-x86_64",
+          }
+          if {file.name for file in files} != required:
+              raise SystemExit("Launcher manifest requires the three same-version Windows/Linux payloads")
 
           def versioned_name(name: str) -> str:
               if name.endswith(".exe"):
@@ -785,50 +873,66 @@ jobs:
           for platform_key in sorted(platforms):
               print(f"  {platform_key}: sha256={platforms[platform_key]['sha256']}")
           PY
-      - name: Upload versioned launcher payloads to GitHub Release
+      - name: Upload versioned launcher payloads to GitHub, R2 and CNB in parallel
+        if: github.ref_type != 'tag' || steps.stable-guard.outputs.publish == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'canary' }}
-        run: gh release upload "$RELEASE_TAG" launcher-updater-r2/azurpilot-* --clobber
-      - name: Trigger MirrorChyanUploading
-        if: github.ref_type == 'tag'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release.yml -f tag="$RELEASE_TAG"
-          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note.yml -f tag="$RELEASE_TAG"
-      - name: Upload versioned payloads to R2
-        env:
           RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || needs.package.outputs.canary-version }}
-        run: |
-          set -eu
-          version="${RELEASE_VERSION#v}"
-          root="launcher-updater-r2"
-          for file in "${root}"/azurpilot-*; do
-            [ -f "${file}" ] || continue
-            name="$(basename "${file}")"
-            aws s3 cp "${file}" "s3://${R2_BUCKET}/${R2_PREFIX}/${version}/${name}" \
-              --endpoint-url "${R2_ENDPOINT}" \
-              --region "${R2_REGION}" \
-              --cache-control "public, max-age=31536000, immutable" \
-              --only-show-errors
-          done
-      # 上传到 CNB Release（多个平台产物并行）。
-      - name: Upload launcher payloads to CNB release
-        env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-        shell: bash
         run: |
-          set -euo pipefail
-          files=(launcher-updater-r2/azurpilot-*)
-          if [[ ! -e "${files[0]}" ]]; then
-            echo "::error::launcher-updater-r2 中没有构建产物" >&2
-            exit 1
-          fi
-
-          upload_cnb() {
+          set -uo pipefail
+          upload_github() (
+            set -euo pipefail
+            # 正式版已由两个 lane 验证并上传；仅金丝雀允许覆盖滚动附件。
+            if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+              gh release upload "$RELEASE_TAG" launcher-updater-r2/azurpilot-* --clobber
+            fi
+          )
+          upload_r2() (
+            set -euo pipefail
+            version="${RELEASE_VERSION#v}"
+            root="launcher-updater-r2"
+            pids=()
+            for file in "${root}"/azurpilot-*; do
+              [ -f "${file}" ] || continue
+              name="$(basename "${file}")"
+              (
+                key="${R2_PREFIX%/}/${version}/${name}"
+                target="s3://${R2_BUCKET}/${key}"
+                scope=(--endpoint-url "$R2_ENDPOINT" --region "$R2_REGION")
+                if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                  tmp="$(mktemp -d)"
+                  trap 'rm -rf "$tmp"' EXIT
+                  if aws s3api head-object --bucket "$R2_BUCKET" --key "$key" "${scope[@]}" > /dev/null 2>"$tmp/head-error"; then
+                    aws s3 cp "$target" "$tmp/existing" "${scope[@]}" --only-show-errors
+                    cmp -s "$file" "$tmp/existing" || { echo "::error::R2 history conflict: $name"; exit 1; }
+                  else
+                    if ! grep -Eq '\(404\)|\(NoSuchKey\)|\(NotFound\)' "$tmp/head-error"; then
+                      cat "$tmp/head-error" >&2
+                      exit 1
+                    fi
+                    aws s3api put-object --bucket "$R2_BUCKET" --key "$key" --body "$file" \
+                      --if-none-match '*' --cache-control 'public, max-age=31536000, immutable' "${scope[@]}" > /dev/null
+                  fi
+                else
+                  aws s3 cp "$file" "$target" "${scope[@]}" \
+                    --cache-control 'public, max-age=31536000, immutable' --only-show-errors
+                fi
+              ) &
+              pids+=($!)
+            done
+            for pid in "${pids[@]}"; do wait "$pid"; done
+          )
+          # 上传到 CNB Release（多个平台产物并行）。
+          upload_cnb() (
+            set -euo pipefail
+            files=(launcher-updater-r2/azurpilot-*)
+            if [[ ! -e "${files[0]}" ]]; then
+              echo "::error::launcher-updater-r2 中没有构建产物" >&2
+              return 1
+            fi
             if [[ -z "${CNB_TOKEN:-}" ]]; then
               echo "::error::缺少 CNB_TOKEN，无法上传构建产物到 CNB" >&2
               return 1
@@ -839,7 +943,7 @@ jobs:
               -o "${cli}"
             chmod +x "${cli}"
 
-            local auth=(-H "Authorization: token ${CNB_TOKEN}" -H "Accept: application/vnd.cnb.api+json")
+            local auth=(-H "Authorization: token ${CNB_TOKEN}" -H 'Accept: application/vnd.cnb.api+json')
             local release_json release_id
             release_json="$(curl -fsS "${auth[@]}" "${CNB_API}/${CNB_REPO}/-/releases/tags/${CNB_RELEASE_TAG}")"
             release_id="$(jq -r '.id // empty' <<<"${release_json}")"
@@ -854,6 +958,15 @@ jobs:
               name="$(basename "${file}")"
               asset_id="$(jq -r --arg name "${name}" '.assets[]? | select(.name == $name) | .id' <<<"${release_json}" | head -n1)"
               if [[ -n "${asset_id}" && "${asset_id}" != "null" ]]; then
+                if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                  (
+                    tmp="$(mktemp)"
+                    trap 'rm -f "$tmp"' EXIT
+                    curl -fsSL "https://cnb.cool/${CNB_REPO}/-/releases/download/${CNB_RELEASE_TAG}/${name}" -o "$tmp"
+                    cmp -s "$file" "$tmp" || { echo "::error::CNB history conflict: $name"; exit 1; }
+                  )
+                  continue
+                fi
                 echo "Deleting existing CNB asset: ${name} (${asset_id})"
                 curl -fsS -X DELETE "${auth[@]}" \
                   "${CNB_API}/${CNB_REPO}/-/releases/${release_id}/assets/${asset_id}" >/dev/null
@@ -888,12 +1001,19 @@ jobs:
                 fi
               done
             fi
-          }
-
-          upload_cnb
+          )
+          upload_github & github_pid=$!
+          upload_r2 & r2_pid=$!
+          upload_cnb & cnb_pid=$!
+          failed=0
+          wait "$github_pid" || { echo "::error::GitHub Release 上传失败" >&2; failed=1; }
+          wait "$r2_pid" || { echo "::error::R2 上传失败" >&2; failed=1; }
+          wait "$cnb_pid" || { echo "::error::CNB 上传失败" >&2; failed=1; }
+          exit "$failed"
       # stable.json 以静态资源整体发布到 Worker（cf-worker/ 中没有 main 脚本），
       # 命中资源的请求不执行 Worker，不消耗 Workers 请求配额。
       - name: Publish stable.json to Cloudflare Worker
+        if: github.ref_type != 'tag' || steps.stable-guard.outputs.publish == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -911,6 +1031,7 @@ jobs:
           python tools/merge_stable_manifest.py "${mode_arg}" launcher-updater-r2/stable.json --output cf-worker/public/updata/stable.json
           bash cf-worker/deploy.sh --message "stable.json ${GITHUB_REF_NAME}"
       - name: Verify Worker serves stable.json
+        if: github.ref_type != 'tag' || steps.stable-guard.outputs.publish == 'true'
         env:
           MANIFEST_URL: ${{ env.NEW_UPDATE_URL }}
           RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || needs.package.outputs.canary-version }}
@@ -934,6 +1055,7 @@ jobs:
           echo "::error::Worker did not serve stable.json ${manifest_field} ${version} within 30 seconds" >&2
           exit 1
       - name: Delete superseded R2 payload versions
+        if: github.ref_type != 'tag'
         env:
           RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || needs.package.outputs.canary-version }}
         run: |
